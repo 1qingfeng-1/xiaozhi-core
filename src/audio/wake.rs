@@ -203,6 +203,25 @@ impl WakePolicy {
         self.voiced_run = 0;
     }
 
+    /// TTS 播放开始：清除唤醒冷却, 让播报中打断立即可用
+    ///
+    /// 唤醒(Triggered)会设置 `cooldown_ms` 抑制窗口, 但"唤醒 → 建连 → TTS
+    /// 开始"只需要 1~2s, 整个播报开头都落在抑制期内, 用户说唤醒词打断时
+    /// 策略一直返回 None (真机表现为"能打断但不够灵敏")。播报期是用户主动
+    /// 打断的窗口, 与防回声冷却目的冲突, 因此单独重新武装。
+    pub fn note_playback_start(&mut self, now_ms: u64) {
+        self.suppressed_until = 0;
+        self.armed = true;
+        self.voiced_run = 0;
+        // 播报开头仍有功放上电 pop / 首句自回声, 保留短预热:
+        // warmup 基于首帧, 这里只保证 start_ms 已过预热期。
+        if let Some(s) = self.start_ms {
+            if now_ms.saturating_sub(s) < self.cfg.warmup_ms {
+                self.start_ms = Some(now_ms.saturating_sub(self.cfg.warmup_ms));
+            }
+        }
+    }
+
     /// TTS 播放结束：进入冷却窗口（回声防护）
     pub fn note_playback_end(&mut self, now_ms: u64) {
         self.suppressed_until = self.suppressed_until.max(now_ms + self.cfg.cooldown_ms);
