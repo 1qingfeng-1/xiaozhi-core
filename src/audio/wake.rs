@@ -215,10 +215,10 @@ impl WakePolicy {
         self.voiced_run = 0;
         // 播报开头仍有功放上电 pop / 首句自回声, 保留短预热:
         // warmup 基于首帧, 这里只保证 start_ms 已过预热期。
-        if let Some(s) = self.start_ms {
-            if now_ms.saturating_sub(s) < self.cfg.warmup_ms {
-                self.start_ms = Some(now_ms.saturating_sub(self.cfg.warmup_ms));
-            }
+        if let Some(s) = self.start_ms
+            && now_ms.saturating_sub(s) < self.cfg.warmup_ms
+        {
+            self.start_ms = Some(now_ms.saturating_sub(self.cfg.warmup_ms));
         }
     }
 
