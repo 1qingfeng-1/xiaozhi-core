@@ -22,6 +22,7 @@ pub mod display;
 pub mod hil;
 pub mod http;
 pub mod idle;
+pub mod image_check;
 pub mod json_scan;
 pub mod mcp;
 pub mod mqtt;
