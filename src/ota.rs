@@ -794,6 +794,178 @@ pub fn next_write(entries: &[OtaDataEntry; 2], app_count: usize) -> (u32, usize)
     (new_seq, slot_for_seq(new_seq, app_count))
 }
 
+/// 引导器一次上电的决策结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootDecision {
+    /// 选中的槽号 (0=ota_0, 1=ota_1)。
+    ///
+    /// 两条都不可启动时走 try-all 兜底, `slot` 给出首个尝试的槽 (无 factory
+    /// 时固定从 0=ota_0 开始), 此时 `try_all == true`; 调用方据此区分
+    /// "选槽" 与 "依次尝试全部 OTA 槽"。
+    pub slot: usize,
+    /// 引导器在本次上电中写出的条目: `(otadata 条目索引, 新条目)`。
+    ///
+    /// 顺序即落盘顺序: 先上电开头的 PENDING_VERIFY→ABORTED (索引 0/1 依次),
+    /// 再选中条目的 NEW→PENDING_VERIFY。至多 2 条 (两条都 PENDING 时只写
+    /// 两次 ABORTED, 不会再选中 NEW)。
+    pub writes: heapless::Vec<(usize, OtaDataEntry), 2>,
+    /// 是否走了 try-all 兜底 (两条都 invalid, 或两条都 CRC 不符无法选出)
+    pub try_all: bool,
+}
+
+/// 纯函数: 给定两条 otadata 与 app 槽数, 计算二级引导器一次上电的决策
+///
+/// 对齐 ESP-IDF v5.5.2 `bootloader_utility.c:379-469`
+/// (`bootloader_utility_get_selected_boot_partition`, 启用
+/// `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`、无 factory 分区):
+///
+/// 1. 先扫描两条条目, 凡 `ota_state == PENDING_VERIFY(1)` 一律改写为
+///    `ABORTED(4)` 并落盘 (不看 seq/CRC);
+/// 2. 两条都 invalid (`seq == 0xFFFFFFFF` 或状态为 INVALID/ABORTED) 时
+///    无 factory → try-all, 从 slot 0 (ota_0) 开始;
+/// 3. 否则选「可启动 (非 invalid 且 CRC 正确) 且 seq 最大」者, 平局取条目
+///    索引小的 (`MAX(seq0, seq1) == seq0` → 取 0);
+/// 4. 选中条目为 `NEW(0)` → 改写为 `PENDING_VERIFY(1)` 并落盘;
+/// 5. 槽号 = `(seq - 1) % app_count`, 按 u32 无符号回绕 (seq=0 → slot 1);
+/// 6. 若既非两条 invalid、又没有任何可启动条目 (两条均 CRC 不符) → 同样
+///    try-all 从 slot 0 开始;
+/// 7. 首次自愈写 VALID 不在这里: 它发生在镜像载入成功之后, 见
+///    [`apply_image_loaded`]。
+///
+/// **与 [`active_seq`] 的区别**: `active_seq` 描述的是「应用运行时刻哪个
+/// 条目代表当前镜像」, 它把 PENDING_VERIFY 当作可启动条目、不做上电开头的
+/// PENDING→ABORTED 改写、也不区分平局取哪条; 而 `boot_decide` 描述的是
+/// 上电瞬间引导器的完整落盘决策 (含 PENDING→ABORTED、NEW→PENDING_VERIFY、
+/// try-all 兜底以及 seq=0 的回绕槽号)。二者不可互相替代: 例如两条均为
+/// PENDING_VERIFY 时 `active_seq` 会返回较大的 seq, 但引导器会先把两条都
+/// ABORTED 并走 try-all。
+///
+/// 本函数不修改入参; 落盘结果通过 [`BootDecision::writes`] 返回, 由调用方
+/// 决定如何写 flash。
+pub fn boot_decide(entries: &[OtaDataEntry; 2], app_count: usize) -> BootDecision {
+    let mut cur = *entries;
+    let mut writes: heapless::Vec<(usize, OtaDataEntry), 2> = heapless::Vec::new();
+
+    // 1. 上电开头: 所有 PENDING_VERIFY 一律标 ABORTED 并落盘。
+    for (i, e) in cur.iter_mut().enumerate() {
+        if e.ota_state == OtaImageState::PendingVerify {
+            e.ota_state = OtaImageState::Aborted;
+            let _ = writes.push((i, *e));
+        }
+    }
+
+    // 2. 两条都 invalid (或没有 app 槽) → try-all 从 ota_0 开始。
+    let both_invalid = select_invalid(&cur[0]) && select_invalid(&cur[1]);
+    if both_invalid || app_count == 0 {
+        return BootDecision {
+            slot: 0,
+            writes,
+            try_all: true,
+        };
+    }
+
+    // 3. 挑选可启动且 seq 最大者; 平局取条目 0。
+    // `is_bootable()` 与 IDF `bootloader_common_ota_select_valid` 同义:
+    // 非 invalid 且 CRC 正确 (NEW/PENDING/VALID/Undefined 状态都可启动)。
+    let valid = [cur[0].is_bootable(), cur[1].is_bootable()];
+    let active = match valid {
+        [true, true] => {
+            if cur[0].ota_seq >= cur[1].ota_seq {
+                Some(0)
+            } else {
+                Some(1)
+            }
+        },
+        [true, false] => Some(0),
+        [false, true] => Some(1),
+        [false, false] => None,
+    };
+
+    // 6. 非 invalid 但两条都 CRC 不符 → 无有效条目, IDF 同样 try-all。
+    let Some(active) = active else {
+        return BootDecision {
+            slot: 0,
+            writes,
+            try_all: true,
+        };
+    };
+
+    // 5. 槽号按 IDF 的无符号回绕计算: seq=0 → 0xFFFFFFFF % app_count。
+    // 与 [`slot_for_seq`] 的夹取语义不同 (后者把 0 当 1, 得 slot 0)。
+    let slot = (cur[active].ota_seq.wrapping_sub(1) % app_count as u32) as usize;
+
+    // 4. 选中的 NEW 条目转 PENDING_VERIFY 并落盘。
+    if cur[active].ota_state == OtaImageState::New {
+        cur[active].ota_state = OtaImageState::PendingVerify;
+        let _ = writes.push((active, cur[active]));
+    }
+
+    BootDecision {
+        slot,
+        writes,
+        try_all: false,
+    }
+}
+
+/// IDF `bootloader_common_ota_select_invalid`: seq 为擦除态或状态为
+/// INVALID/ABORTED (不检查 CRC)。
+fn select_invalid(e: &OtaDataEntry) -> bool {
+    e.ota_seq == UNINITIALIZED_SEQUENCE
+        || matches!(e.ota_state, OtaImageState::Invalid | OtaImageState::Aborted)
+}
+
+/// 引导器上电流程中的显式事件 (与 [`boot_decide`] 选槽函数解耦)
+///
+/// 载入成功后的首次自愈写入属于事件副作用, 不放进选槽函数: 选槽只关心
+/// otadata 前置状态, 自愈要等镜像真正载入成功 (`load_boot_image` 成功路径)
+/// 才知道实际启动的是哪个槽。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootEvent {
+    /// 镜像从 `slot` 载入成功 (对应 IDF `set_actual_ota_seq` 调用点)
+    ImageLoaded { slot: usize },
+}
+
+impl BootEvent {
+    /// 把事件应用到已经落盘的 otadata 两条状态上
+    pub fn apply(self, entries: &mut [OtaDataEntry; 2]) {
+        match self {
+            Self::ImageLoaded { slot } => apply_image_loaded(entries, slot),
+        }
+    }
+}
+
+/// 镜像载入成功事件 (`BootEvent::ImageLoaded`) 的首次自愈写入
+///
+/// 对齐 IDF v5.5.2 `bootloader_utility.c` 的 `ota_has_initial_contents` 与
+/// `set_actual_ota_seq`: 仅当 **两条都 invalid** 且 **每条都满足
+/// `seq == 0xFFFFFFFF` 或 CRC 不符** 时, 在镜像载入成功后才向 otadata[0]
+/// 写入 `{ota_seq = slot + 1, state = VALID, crc = ota_select_crc(seq)}`
+/// (IDF 用 `memset(0xFF)` 后只改 seq/state/crc, 故 label 20B 保持 0xFF,
+/// 但模型不依赖 label; 槽号仍按 `(seq - 1) % app_count` 映射)。其余情况
+/// (含两条 ABORTED 但 seq/CRC 正常) 不写。
+///
+/// `entries` 必须是**应用了 [`BootDecision::writes`] 之后的落盘状态**:
+/// 上电开头的 PENDING→ABORTED 会影响 `select_invalid` 判定 (IDF 先改写
+/// 再看 invalid)。`slot` 是实际成功载入的 app 槽号 (try-all 时可能是
+/// 回退后命中的 1)。
+///
+/// 注意: 仅有「两条 seq 全 MAX 或 CRC 不符」还不够——IDF 只在两条都
+/// invalid 走 try-all 的分支才置位 `ota_has_initial_contents`。若两条
+/// 状态均非 invalid 但 CRC 都不对, 同样 try-all, 却不会自愈。
+pub fn apply_image_loaded(entries: &mut [OtaDataEntry; 2], slot: usize) {
+    let both_invalid = select_invalid(&entries[0]) && select_invalid(&entries[1]);
+    let both_initial_or_bad_crc = entries
+        .iter()
+        .all(|e| e.ota_seq == UNINITIALIZED_SEQUENCE || e.crc != ota_select_crc(e.ota_seq));
+    if both_invalid && both_initial_or_bad_crc {
+        // seq = index + 1 (IDF `set_actual_ota_seq`), 固定写 otadata[0];
+        // label 按 IDF memset(0xFF) 保留擦除态填充
+        let mut entry = OtaDataEntry::new(slot as u32 + 1, "", OtaImageState::Valid);
+        entry.seq_label = [0xFFu8; 20];
+        entries[0] = entry;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -1487,5 +1659,407 @@ mod tests {
         let [e3, f3] = read_otadata(&buf3);
         assert_eq!(active_seq(&[e3, f3]), Some(3));
         assert_eq!(active_slot(&[e3, f3], 2), Some(0));
+    }
+
+    // ===== 二级引导器选槽模型 (T1–T21 可离线建模部分) =====
+
+    /// 真实擦除态条目 (otadata 分区全 0xFF 读出的结果: seq=MAX, crc=MAX)
+    fn erased_entry() -> OtaDataEntry {
+        OtaDataEntry::from_bytes(&[0xFFu8; 32])
+    }
+
+    /// 把引导器本次上电写出的条目落到内存中的两条状态上
+    fn apply_writes(entries: &[OtaDataEntry; 2], d: &BootDecision) -> [OtaDataEntry; 2] {
+        let mut out = *entries;
+        for &(idx, entry) in &d.writes {
+            out[idx] = entry;
+        }
+        out
+    }
+
+    /// T1: 全擦除 → try-all slot0; 载入成功后自愈写 entry0=(seq1, VALID)
+    #[test]
+    fn t01_erased_otadata_try_all_and_self_heal() {
+        let entries = [erased_entry(), erased_entry()];
+        let d = boot_decide(&entries, 2);
+        assert_eq!(d.slot, 0);
+        assert!(d.try_all);
+        assert!(d.writes.is_empty());
+
+        // 镜像载入成功事件: 两条都 seq=MAX 且都 invalid → 写 entry0=(1, VALID)
+        let mut after = apply_writes(&entries, &d);
+        BootEvent::ImageLoaded { slot: d.slot }.apply(&mut after);
+        assert_eq!(after[0].ota_seq, 1);
+        assert_eq!(after[0].ota_state, OtaImageState::Valid);
+        assert!(after[0].is_valid());
+        assert_eq!(after[0].crc, ota_select_crc(1));
+        // IDF memset(0xFF) 后只改 seq/state/crc → label 保持 0xFF 填充
+        assert_eq!(after[0].seq_label, [0xFFu8; 20]);
+        assert_eq!(after[1], erased_entry());
+    }
+
+    /// T2: 两条 ABORTED → try-all slot0, 不自愈
+    #[test]
+    fn t02_both_aborted_try_all_no_self_heal() {
+        let entries = [
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::Aborted),
+            OtaDataEntry::new(1, "1.0.0", OtaImageState::Aborted),
+        ];
+        let d = boot_decide(&entries, 2);
+        assert_eq!(d.slot, 0);
+        assert!(d.try_all);
+        assert!(d.writes.is_empty());
+
+        // 虽两条都 invalid, 但 seq/CRC 均正常 → 不触发首次自愈
+        let mut after = apply_writes(&entries, &d);
+        apply_image_loaded(&mut after, d.slot);
+        assert_eq!(after, entries);
+    }
+
+    /// T3: VALID + 擦除 → slot0 无写
+    #[test]
+    fn t03_valid_plus_erased_keeps_slot0_silent() {
+        let entries = [
+            OtaDataEntry::new(1, "1.0.0", OtaImageState::Valid),
+            erased_entry(),
+        ];
+        let d = boot_decide(&entries, 2);
+        assert_eq!(d.slot, 0);
+        assert!(!d.try_all);
+        assert!(d.writes.is_empty());
+
+        let mut after = apply_writes(&entries, &d);
+        apply_image_loaded(&mut after, d.slot);
+        assert_eq!(after, entries);
+    }
+
+    /// T4: VALID + NEW → slot1, 写 PENDING
+    #[test]
+    fn t04_valid_plus_new_selects_slot1_and_marks_pending() {
+        let entries = [
+            OtaDataEntry::new(1, "1.0.0", OtaImageState::Valid),
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::New),
+        ];
+        let d = boot_decide(&entries, 2);
+        assert_eq!(d.slot, 1);
+        assert!(!d.try_all);
+        assert_eq!(d.writes.len(), 1);
+        assert_eq!(d.writes[0].0, 1);
+        assert_eq!(d.writes[0].1.ota_seq, 2);
+        assert_eq!(d.writes[0].1.ota_state, OtaImageState::PendingVerify);
+        assert_eq!(d.writes[0].1.crc, ota_select_crc(2));
+
+        // 写盘后 NEW 已变 PENDING; 载入成功不触发自愈
+        let mut after = apply_writes(&entries, &d);
+        apply_image_loaded(&mut after, d.slot);
+        assert_eq!(after[0], entries[0]);
+        assert_eq!(after[1].ota_state, OtaImageState::PendingVerify);
+    }
+
+    /// T5: VALID + PENDING → 写 ABORTED, 选 slot0 (核心回滚用例)
+    #[test]
+    fn t05_pending_is_aborted_and_rolls_back_to_slot0() {
+        let entries = [
+            OtaDataEntry::new(1, "1.0.0", OtaImageState::Valid),
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::PendingVerify),
+        ];
+        // 对比: active_seq 描述运行时刻, 把 PENDING 当可启动 → 认为运行 slot1;
+        // 引导器上电却会先 ABORTED 它并回槽 0。二者不可互相替代。
+        assert_eq!(active_seq(&entries), Some(2));
+        assert_eq!(active_slot(&entries, 2), Some(1));
+
+        let d = boot_decide(&entries, 2);
+        assert_eq!(d.slot, 0);
+        assert!(!d.try_all);
+        assert_eq!(d.writes.len(), 1);
+        assert_eq!(d.writes[0].0, 1);
+        assert_eq!(d.writes[0].1.ota_seq, 2);
+        assert_eq!(d.writes[0].1.ota_state, OtaImageState::Aborted);
+
+        let after = apply_writes(&entries, &d);
+        assert_eq!(after[0], entries[0]);
+        assert_eq!(after[1].ota_state, OtaImageState::Aborted);
+        assert!(!after[1].is_bootable());
+    }
+
+    /// T6: 确认后 VALID → 再 boot 选 slot1
+    #[test]
+    fn t06_confirmed_image_is_selected_on_next_boot() {
+        // T5 上电落盘后的状态: entry0=seq1 VALID, entry1=seq2 ABORTED
+        let entries = [
+            OtaDataEntry::new(1, "1.0.0", OtaImageState::Valid),
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::PendingVerify),
+        ];
+        let d = boot_decide(&entries, 2);
+        let mut state = apply_writes(&entries, &d);
+        assert_eq!(state[1].ota_state, OtaImageState::Aborted);
+
+        // 模拟应用 confirm_running_image: 用 OtaDataEntry::new(seq, label, Valid)
+        // 把待确认条目写回 VALID (这里假设本次确认的是 seq2 的新镜像)
+        state[1] = OtaDataEntry::new(2, "2.0.0", OtaImageState::Valid);
+        // 对齐应用侧确认写回: 擦除后写 VALID, crc 正常, 两端可互相验证
+
+        let d2 = boot_decide(&state, 2);
+        assert_eq!(d2.slot, 1);
+        assert!(!d2.try_all);
+        assert!(d2.writes.is_empty());
+    }
+
+    /// T7: 运行版本不匹配不确认 → boot 时 abort 并回槽 0
+    #[test]
+    fn t07_version_mismatch_never_confirms_and_rolls_back() {
+        // 回滚后的旧应用 (1.0.0) 看到待确认条目 label=2.0.0 不匹配, 不确认;
+        // 下一次上电引导器把 PENDING 标 ABORTED 并回到槽 0。
+        let entries = [
+            OtaDataEntry::new(1, "1.0.0", OtaImageState::Valid),
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::PendingVerify),
+        ];
+        assert_ne!(entries[1].label_str(), "1.0.0");
+        let d = boot_decide(&entries, 2);
+        assert_eq!(d.slot, 0);
+        assert_eq!(d.writes.len(), 1);
+        assert_eq!(
+            d.writes[0],
+            (1, OtaDataEntry::new(2, "2.0.0", OtaImageState::Aborted))
+        );
+        let after = apply_writes(&entries, &d);
+        assert_eq!(after[1].ota_state, OtaImageState::Aborted);
+        assert!(after[0].is_valid());
+    }
+
+    /// T8: VALID + NEW 但 CRC 错 → 选 slot0, 不触发 NEW→PENDING
+    #[test]
+    fn t08_bad_crc_new_entry_ignored_no_pending_write() {
+        let mut bad_new = OtaDataEntry::new(2, "2.0.0", OtaImageState::New);
+        bad_new.crc ^= 1;
+        assert!(!bad_new.is_bootable());
+        let entries = [OtaDataEntry::new(1, "1.0.0", OtaImageState::Valid), bad_new];
+
+        let d = boot_decide(&entries, 2);
+        assert_eq!(d.slot, 0);
+        assert!(!d.try_all);
+        // 坏 CRC 的 NEW 未被选中 → 绝不改写成 PENDING_VERIFY
+        assert!(d.writes.is_empty());
+
+        let mut after = apply_writes(&entries, &d);
+        apply_image_loaded(&mut after, d.slot);
+        assert_eq!(after, entries);
+    }
+
+    /// T10: 两条 VALID (seq2 / seq1) → slot1 (条目索引≠槽号)
+    #[test]
+    fn t10_entry_index_is_not_slot_number() {
+        // 选中的是 entry0 (seq2 最大), 但 (2-1)%2=1 → 槽 1=ota_1
+        let entries = [
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::Valid),
+            OtaDataEntry::new(1, "1.0.0", OtaImageState::Valid),
+        ];
+        let d = boot_decide(&entries, 2);
+        assert_eq!(d.slot, 1);
+        assert!(!d.try_all);
+        assert!(d.writes.is_empty());
+        assert_eq!(slot_for_seq(2, 2), d.slot);
+    }
+
+    /// T11: 平局 seq 3/3 → 取 entry0 → slot0
+    #[test]
+    fn t11_tie_breaks_to_entry0() {
+        // 两条 VALID 平局 → 取 entry0; 两边 seq 都是 3, 槽号均为 (3-1)%2=0
+        let both_valid = [
+            OtaDataEntry::new(3, "3.0.0", OtaImageState::Valid),
+            OtaDataEntry::new(3, "3.0.0", OtaImageState::Valid),
+        ];
+        let d = boot_decide(&both_valid, 2);
+        assert_eq!(d.slot, 0);
+        assert!(d.writes.is_empty());
+
+        // 可观测的平局判定: entry0=VALID, entry1=NEW, 同为 seq3。
+        // 正确取 entry0 → 不写; 若误取 entry1 会触发 NEW→PENDING 写。
+        let tie_new = [
+            OtaDataEntry::new(3, "3.0.0", OtaImageState::Valid),
+            OtaDataEntry::new(3, "3.0.0", OtaImageState::New),
+        ];
+        let d2 = boot_decide(&tie_new, 2);
+        assert_eq!(d2.slot, 0);
+        assert!(d2.writes.is_empty());
+    }
+
+    /// T13: 反例 — 两条 invalid 且坏镜像在 ota_0 → try-all 仍选 slot0
+    ///
+    /// 这是「try-all 没有记忆」的反例: 即使 ota_0 是已知的坏镜像 (ABORTED),
+    /// 引导器也不会回滚到旧槽 ota_1, 而是仍从 ota_0 起试。
+    #[test]
+    fn t13_try_all_has_no_memory_still_starts_at_bad_ota0() {
+        // 坏镜像 seq3 映射槽 0; 旧条目 seq2 Invalid 映射槽 1
+        let entries = [
+            OtaDataEntry::new(3, "3.0.0", OtaImageState::Aborted),
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::Invalid),
+        ];
+        let d = boot_decide(&entries, 2);
+        assert!(d.try_all);
+        // 不是回滚到旧槽 (1), 而是固定从 ota_0 (已知坏槽) 重新试起
+        assert_eq!(d.slot, 0);
+        assert_ne!(d.slot, 1);
+        assert!(d.writes.is_empty());
+    }
+
+    /// T14: 双 PENDING → 双 ABORTED + try-all
+    #[test]
+    fn t14_both_pending_both_aborted_then_try_all() {
+        let entries = [
+            OtaDataEntry::new(1, "1.0.0", OtaImageState::PendingVerify),
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::PendingVerify),
+        ];
+        let d = boot_decide(&entries, 2);
+        assert!(d.try_all);
+        assert_eq!(d.slot, 0);
+        assert_eq!(d.writes.len(), 2);
+        assert_eq!(
+            d.writes[0],
+            (0, OtaDataEntry::new(1, "1.0.0", OtaImageState::Aborted))
+        );
+        assert_eq!(
+            d.writes[1],
+            (1, OtaDataEntry::new(2, "2.0.0", OtaImageState::Aborted))
+        );
+
+        let after = apply_writes(&entries, &d);
+        assert_eq!(after[0].ota_state, OtaImageState::Aborted);
+        assert_eq!(after[1].ota_state, OtaImageState::Aborted);
+    }
+
+    /// T15: seq=0 回绕 → slot1 (并记录与 `slot_for_seq` 的差异)
+    #[test]
+    fn t15_seq_zero_wraps_to_slot1_unlike_slot_for_seq() {
+        // 损坏的 seq=0 但 CRC 自洽 → 引导器视为可启动条目
+        let entries = [
+            OtaDataEntry::new(0, "corrupt", OtaImageState::Valid),
+            erased_entry(),
+        ];
+        assert!(entries[0].is_bootable());
+
+        let d = boot_decide(&entries, 2);
+        assert!(!d.try_all);
+        assert!(d.writes.is_empty());
+        // IDF: (uint32_t)(0 - 1) % 2 = 0xFFFFFFFF % 2 = 1 → slot1
+        assert_eq!(d.slot, 1);
+        // 现有 slot_for_seq 把 seq=0 夹到 1 → slot0, 语义不同 (见其文档)
+        assert_eq!(slot_for_seq(0, 2), 0);
+        assert_ne!(d.slot, slot_for_seq(0, 2));
+    }
+
+    /// T20: 无已确认槽时 `next_write` 会写正在运行的槽
+    ///
+    /// 风险: try-all 从 ota_0 启动 (运行槽 0), 但 `active_seq` 返回 None →
+    /// `next_write` 算出 (seq=1, 槽 0), 目标正是正在运行的 ota_0:
+    /// OTA 擦写失败或新镜像不启动时没有任何旧槽条目可回退。
+    #[test]
+    fn t20_next_write_targets_running_slot_without_confirmed_entry() {
+        // 场景 A: 两条擦除 → try-all 从槽 0 运行
+        let er = [erased_entry(), erased_entry()];
+        let d = boot_decide(&er, 2);
+        assert_eq!(d.slot, 0);
+        assert!(d.try_all);
+        assert!(!er.iter().any(|e| e.is_valid()));
+        assert_eq!(active_seq(&er), None);
+        let (seq, target) = next_write(&er, 2);
+        assert_eq!((seq, target), (1, 0));
+        assert_eq!(target, d.slot); // 写进正在运行的槽
+
+        // 场景 B: 两条 ABORTED → 同样 try-all 槽 0, next_write 仍指向槽 0
+        let ab = [
+            OtaDataEntry::new(3, "3.0.0", OtaImageState::Aborted),
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::Aborted),
+        ];
+        let d2 = boot_decide(&ab, 2);
+        assert_eq!(d2.slot, 0);
+        assert_eq!(next_write(&ab, 2), (1, 0));
+        assert_eq!(next_write(&ab, 2).1, d2.slot);
+    }
+
+    // ----- 补充: 未编号的组合边界 (离线可建模) -----
+
+    /// 一条 PENDING + 一条 NEW: 落盘顺序为先 ABORTED 旧条, 再 PENDING 新条
+    #[test]
+    fn pending_and_new_write_order_and_slot() {
+        let entries = [
+            OtaDataEntry::new(1, "1.0.0", OtaImageState::PendingVerify),
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::New),
+        ];
+        let d = boot_decide(&entries, 2);
+        assert_eq!(d.slot, 1);
+        assert!(!d.try_all);
+        assert_eq!(d.writes.len(), 2);
+        assert_eq!(
+            d.writes[0],
+            (0, OtaDataEntry::new(1, "1.0.0", OtaImageState::Aborted))
+        );
+        assert_eq!(
+            d.writes[1],
+            (
+                1,
+                OtaDataEntry::new(2, "2.0.0", OtaImageState::PendingVerify)
+            )
+        );
+    }
+
+    /// 两条都非 invalid 但 CRC 均不符 → try-all 且不自愈
+    ///
+    /// IDF 在 else 分支 `get_active_otadata == -1` 时 boot_index=FACTORY_INDEX
+    /// (-1), `load_boot_image` 从 -1 以后仍按 0,1 顺序尝试, 但
+    /// `ota_has_initial_contents` 未置位 → 不写 VALID。
+    #[test]
+    fn both_bad_crc_non_invalid_try_all_without_self_heal() {
+        let mut a = OtaDataEntry::new(1, "1.0.0", OtaImageState::Valid);
+        a.crc ^= 1;
+        let mut b = OtaDataEntry::new(2, "2.0.0", OtaImageState::New);
+        b.crc ^= 1;
+        let entries = [a, b];
+        let d = boot_decide(&entries, 2);
+        assert!(d.try_all);
+        assert_eq!(d.slot, 0);
+        assert!(d.writes.is_empty());
+
+        let mut after = apply_writes(&entries, &d);
+        apply_image_loaded(&mut after, d.slot);
+        assert_eq!(after, entries);
+    }
+
+    /// 一条擦除 + 一条 CRC 正常但 ABORTED → 虽两条 invalid, 不触发自愈
+    #[test]
+    fn self_heal_requires_both_seq_max_or_bad_crc() {
+        let entries = [
+            erased_entry(),
+            OtaDataEntry::new(2, "2.0.0", OtaImageState::Aborted),
+        ];
+        let d = boot_decide(&entries, 2);
+        assert!(d.try_all);
+        assert_eq!(d.slot, 0);
+        let mut after = apply_writes(&entries, &d);
+        apply_image_loaded(&mut after, d.slot);
+        assert_eq!(after, entries);
+    }
+
+    /// 自愈条目编号用实际载入槽: try-all 回退命中槽 1 时写 entry0=(seq2, VALID)
+    ///
+    /// 对齐 IDF `set_actual_ota_seq`: `ota_seq = index + 1`, 固定写 otadata[0];
+    /// 槽号仍按 `(seq-1)%2` 映射回 slot1。
+    #[test]
+    fn self_heal_uses_actually_loaded_slot() {
+        let entries = [erased_entry(), erased_entry()];
+        let d = boot_decide(&entries, 2);
+        assert!(d.try_all);
+        let mut after = apply_writes(&entries, &d);
+        apply_image_loaded(&mut after, 1);
+        assert_eq!(after[0].ota_seq, 2);
+        assert_eq!(after[0].ota_state, OtaImageState::Valid);
+        assert!(after[0].is_valid());
+        assert_eq!(after[0].seq_label, [0xFFu8; 20]);
+        assert_eq!(slot_for_seq(after[0].ota_seq, 2), 1);
+        assert_eq!(after[1], erased_entry());
+        // 再 boot 一次: entry0 seq2 VALID → slot1, 无写
+        let d2 = boot_decide(&after, 2);
+        assert_eq!(d2.slot, 1);
+        assert!(d2.writes.is_empty());
     }
 }
