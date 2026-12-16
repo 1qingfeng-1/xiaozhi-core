@@ -10,6 +10,8 @@
 //!    的编解码 + `ota_select_crc` (reflected CRC-32, init 0, xorout 0xFFFFFFFF) +
 //!    `active_seq`/`active_slot`/`next_write` (双 app 乒乓切换 + 回滚保留)。
 //!    供固件烧写新镜像后写 otadata 分区, 二级 bootloader 据此选活动槽。
+//! 3. **失败计数记录**: `encode_failure_record`/`decode_failure_record`
+//!    (40B, NVS 0xC000: magic + 版本串 32B + count + 0xFF 尾部)。
 
 /// OTA 清单 — 固件更新信息 + 可选服务端时间/WebSocket 配置
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,41 +320,48 @@ fn parse_websocket(body: &str) -> Option<WebsocketConfig<'_>> {
 ///
 /// 对齐 C++: `firmware`/`server_time`/`websocket` 三块独立解析。若响应没有
 /// `firmware` (例如仅下发校时/WS 参数), 返回 `version == "" && url == ""` 的
-/// 清单, 下游按空版本判定无更新; 若三块都没有则返回 None。
+/// 清单, 下游按空版本判定无更新; 若 `firmware` 存在但缺 `url` 或 `version`,
+/// 只丢弃 firmware 这一段 (仍按空版本处理), 不丢弃已解析的 server_time /
+/// websocket 等字段。若各段都没有有效内容则返回 None。
 pub fn parse_manifest(body: &str) -> Option<OtaManifest<'_>> {
     let server_time = parse_server_time(body);
     let websocket = parse_websocket(body);
-    let Some(window) = object_window(body, "firmware") else {
-        let has_sections = server_time.is_some() || websocket.is_some();
-        return if has_sections {
-            Some(OtaManifest {
-                version: "",
-                url: "",
-                sha256: None,
-                force: false,
-                server_time,
-                websocket,
-            })
-        } else {
-            None
-        };
-    };
-    let version = str_field(window, "version")?;
-    let url = str_field(window, "url")?;
-    let sha256 = str_field(window, "sha256").or_else(|| str_field(window, "hash"));
-    // 对齐 C++: 只有数值 1 才算强制 (字符串 "1"/1.5 都不算)
-    let force = matches!(
-        num_field(window, "force").and_then(parse_whole::<i64>),
-        Some(1)
-    );
-    Some(OtaManifest {
-        version,
-        url,
-        sha256,
-        force,
-        server_time,
-        websocket,
-    })
+    let firmware = object_window(body, "firmware").and_then(|window| {
+        let version = str_field(window, "version")?;
+        let url = str_field(window, "url")?;
+        let sha256 = str_field(window, "sha256").or_else(|| str_field(window, "hash"));
+        // 对齐 C++: 只有数值 1 才算强制 (字符串 "1"/1.5 都不算)
+        let force = matches!(
+            num_field(window, "force").and_then(parse_whole::<i64>),
+            Some(1)
+        );
+        Some((version, url, sha256, force))
+    });
+    match firmware {
+        Some((version, url, sha256, force)) => Some(OtaManifest {
+            version,
+            url,
+            sha256,
+            force,
+            server_time,
+            websocket,
+        }),
+        None => {
+            let has_sections = server_time.is_some() || websocket.is_some();
+            if has_sections || object_window(body, "firmware").is_some() {
+                Some(OtaManifest {
+                    version: "",
+                    url: "",
+                    sha256: None,
+                    force: false,
+                    server_time,
+                    websocket,
+                })
+            } else {
+                None
+            }
+        },
+    }
 }
 
 /// 解析激活码字段 (C++ 返回的 activation.code, 设备端目前仅日志)
@@ -384,6 +393,63 @@ pub fn parse_mqtt_config(body: &str) -> Option<MqttConfig<'_>> {
         publish_topic: str_field(window, "publish_topic")?,
         subscribe_topic: str_field(window, "subscribe_topic")?,
     })
+}
+
+// ===== OTA 失败计数记录 (NVS 0xC000, 40B) =====
+//
+// 布局: magic u32 LE @0..4 | 版本串 32B @4..36 (先填 0 再按 UTF-8 边界截断,
+// 最多 31B, 尾部恒为 0) | count u8 @36 | 擦除态 0xFF @37..40。
+// count == 0 或 0xFF 视为无记录 (未写入/擦除态); magic 不符返回 None。
+
+/// 失败计数记录魔数 `'XOTA'` (小端 u32)
+pub const FAILURE_RECORD_MAGIC: u32 = 0x4154_4F58;
+/// 失败计数记录总长度 (NVS 0xC000 写入 40B)
+pub const FAILURE_RECORD_SIZE: usize = 40;
+/// 版本串槽位长度 (32B, 含 NUL)
+pub const FAILURE_RECORD_VERSION_LEN: usize = 32;
+
+/// 编码 OTA 失败计数记录为 40B (保持现有 NVS 0xC000 字节布局)
+///
+/// 版本串写入 32B 槽 (先填 0), 最多取 31B 且不切断 UTF-8 多字节字符。
+/// `count` 为 0 或 0xFF 时记录会被 [`decode_failure_record`] 视为无效。
+pub fn encode_failure_record(version: &str, count: u8) -> [u8; FAILURE_RECORD_SIZE] {
+    let mut buf = [0xFFu8; FAILURE_RECORD_SIZE];
+    buf[0..4].copy_from_slice(&FAILURE_RECORD_MAGIC.to_le_bytes());
+    let mut n = version.len().min(FAILURE_RECORD_VERSION_LEN - 1);
+    while n > 0 && !version.is_char_boundary(n) {
+        n -= 1;
+    }
+    buf[4..4 + FAILURE_RECORD_VERSION_LEN].fill(0);
+    buf[4..4 + n].copy_from_slice(&version.as_bytes()[..n]);
+    buf[36] = count;
+    buf
+}
+
+/// 解码 40B OTA 失败计数记录
+///
+/// magic 不符 / count 为 0 或 0xFF / 版本串非 UTF-8 → None。
+/// 版本槽尾部可能残留擦除态 0xFF (旧记录只写 40B), 需先按 0/0xFF 截断
+/// 再做 UTF-8 校验。
+pub fn decode_failure_record(
+    buf: &[u8; FAILURE_RECORD_SIZE],
+) -> Option<(heapless::String<32>, u8)> {
+    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if magic != FAILURE_RECORD_MAGIC {
+        return None;
+    }
+    let count = buf[36];
+    if count == 0 || count == 0xFF {
+        return None;
+    }
+    let ver_bytes = &buf[4..4 + FAILURE_RECORD_VERSION_LEN];
+    let end = ver_bytes
+        .iter()
+        .position(|&b| b == 0 || b == 0xFF)
+        .unwrap_or(FAILURE_RECORD_VERSION_LEN);
+    let ver = core::str::from_utf8(&ver_bytes[..end]).ok()?;
+    let mut s = heapless::String::<32>::new();
+    s.push_str(ver).ok()?;
+    Some((s, count))
 }
 
 // e9 固件镜像头校验 (纯逻辑, host 单测)
@@ -769,8 +835,49 @@ mod tests {
     }
 
     #[test]
-    fn manifest_missing_url_is_none() {
-        assert_eq!(parse_manifest(r#"{"firmware":{"version":"1.0"}}"#), None);
+    fn manifest_firmware_missing_fields_keeps_other_sections() {
+        const ST: &str = r#""server_time":{"timestamp":1700000000123,"timezone_offset":480}"#;
+        const WS: &str = r#""websocket":{"url":"ws://h/","token":"t","version":2}"#;
+
+        // 缺 url: 只丢 firmware 段, server_time/websocket 保留
+        let no_url = std::format!(r#"{{"firmware":{{"version":"1.0.0"}},{ST},{WS}}}"#);
+        let m = parse_manifest(&no_url).unwrap();
+        assert_eq!((m.version, m.url), ("", ""));
+        assert_eq!((m.sha256, m.force), (None, false));
+        assert_eq!(m.server_time.unwrap().timestamp_ms, 1_700_000_000_123);
+        assert_eq!(m.websocket.unwrap().url, "ws://h/");
+
+        // 缺 version
+        let no_ver = std::format!(r#"{{"firmware":{{"url":"http://x"}},{ST},{WS}}}"#);
+        let m = parse_manifest(&no_ver).unwrap();
+        assert_eq!((m.version, m.url), ("", ""));
+        assert_eq!(m.server_time.unwrap().timestamp_ms, 1_700_000_000_123);
+        assert_eq!(m.websocket.unwrap().url, "ws://h/");
+
+        // version 与 url 都缺
+        let neither = std::format!(r#"{{"firmware":{{"sha256":"abcd"}},{ST},{WS}}}"#);
+        let m = parse_manifest(&neither).unwrap();
+        assert_eq!((m.version, m.url), ("", ""));
+        assert_eq!((m.sha256, m.force), (None, false));
+        assert_eq!(m.server_time.unwrap().timestamp_ms, 1_700_000_000_123);
+        assert_eq!(m.websocket.unwrap().url, "ws://h/");
+
+        // version + url 齐全: firmware 段完整解析
+        let full =
+            std::format!(r#"{{"firmware":{{"version":"1.0.0","url":"http://x"}},{ST},{WS}}}"#);
+        let m = parse_manifest(&full).unwrap();
+        assert_eq!((m.version, m.url), ("1.0.0", "http://x"));
+        assert_eq!(m.server_time.unwrap().timestamp_ms, 1_700_000_000_123);
+        assert_eq!(m.websocket.unwrap().url, "ws://h/");
+    }
+
+    #[test]
+    fn manifest_firmware_incomplete_without_sections_is_empty() {
+        // 只有不完整 firmware: 仍返回空版本清单 (无更新), 而非整体 None
+        let m = parse_manifest(r#"{"firmware":{"version":"1.0"}}"#).unwrap();
+        assert_eq!((m.version, m.url), ("", ""));
+        assert_eq!(m.server_time, None);
+        assert_eq!(m.websocket, None);
         assert_eq!(parse_manifest("not json"), None);
     }
 
@@ -1056,6 +1163,121 @@ mod tests {
     fn rejects_short_image() {
         assert_eq!(validate_image_header(&[E9_MAGIC; 16]), None);
         assert_eq!(validate_image_header(&[]), None);
+    }
+
+    // ===== OTA 失败计数记录 (NVS 0xC000) =====
+
+    #[test]
+    fn failure_record_roundtrip_and_layout() {
+        let buf = encode_failure_record("2.3.4", 2);
+        assert_eq!(buf.len(), 40);
+        // 布局: magic@0..4, 版本@4..36 (后续填 0), count@36, 尾部 37..40 为 0xFF
+        assert_eq!(&buf[0..4], &FAILURE_RECORD_MAGIC.to_le_bytes());
+        assert_eq!(&buf[4..9], b"2.3.4");
+        assert!(buf[9..36].iter().all(|&b| b == 0));
+        assert_eq!(buf[36], 2);
+        assert!(buf[37..40].iter().all(|&b| b == 0xFF));
+
+        let (ver, count) = decode_failure_record(&buf).unwrap();
+        assert_eq!(ver.as_str(), "2.3.4");
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn failure_record_rejects_bad_magic() {
+        let mut buf = encode_failure_record("1.0.0", 1);
+        buf[0] ^= 0xFF;
+        assert_eq!(decode_failure_record(&buf), None);
+    }
+
+    #[test]
+    fn failure_record_count_zero_or_erased_is_none() {
+        // count == 0 视为无记录
+        assert_eq!(
+            decode_failure_record(&encode_failure_record("1.0.0", 0)),
+            None
+        );
+        // count == 0xFF (擦除态) 视为无记录
+        assert_eq!(
+            decode_failure_record(&encode_failure_record("1.0.0", 0xFF)),
+            None
+        );
+        // 全擦除扇区 (magic 也是 0xFF) → None
+        assert_eq!(decode_failure_record(&[0xFFu8; 40]), None);
+    }
+
+    #[test]
+    fn failure_record_version_length_boundaries() {
+        // 19/20/21 字符均在 32B 槽内, 完整保留不截断
+        for len in [19usize, 20, 21] {
+            let ver: std::string::String = (0..len).map(|_| 'v').collect();
+            let buf = encode_failure_record(&ver, 3);
+            assert_eq!(&buf[4..4 + len], ver.as_bytes());
+            assert!(buf[4 + len..36].iter().all(|&b| b == 0));
+            let (got, count) = decode_failure_record(&buf).unwrap();
+            assert_eq!(got.as_str(), ver.as_str());
+            assert_eq!(count, 3);
+        }
+        // 恰好 31 字符仍完整; 32 字符截断到 31
+        let v31 = "a".repeat(31);
+        assert_eq!(
+            decode_failure_record(&encode_failure_record(&v31, 1))
+                .unwrap()
+                .0
+                .as_str(),
+            v31.as_str()
+        );
+        let v32 = "a".repeat(32);
+        let (got, _) = decode_failure_record(&encode_failure_record(&v32, 1)).unwrap();
+        assert_eq!(got.len(), 31);
+        assert_eq!(got.as_str(), "a".repeat(31).as_str());
+    }
+
+    #[test]
+    fn failure_record_truncates_multibyte_utf8_safely() {
+        // 中文 3 字节/字: 10 字 = 30B 完整; 11 字 = 33B 截断到 30B (10 字)
+        let ten = "固件版本一二三四五六"; // 10 chars * 3B = 30B
+        assert_eq!(ten.len(), 30);
+        let buf = encode_failure_record(ten, 1);
+        let (got, _) = decode_failure_record(&buf).unwrap();
+        assert_eq!(got.as_str(), ten);
+
+        let eleven = "固件版本一二三四五六七"; // 11 chars * 3B = 33B
+        assert_eq!(eleven.len(), 33);
+        let buf = encode_failure_record(eleven, 2);
+        // 截断到 30B 字符边界, 不 panic, 且解码仍是合法 UTF-8
+        let (got, count) = decode_failure_record(&buf).unwrap();
+        assert_eq!(got.as_str(), ten);
+        assert_eq!(count, 2);
+        assert_eq!(&buf[34..36], &[0, 0]);
+
+        // 混合 ASCII + 中文, 边界落在多字节字符中间时回退到字符起点
+        let mixed = "v1.0-版本号"; // 5 + 9 = 14B
+        assert_eq!(
+            decode_failure_record(&encode_failure_record(mixed, 1))
+                .unwrap()
+                .0
+                .as_str(),
+            mixed
+        );
+    }
+
+    #[test]
+    fn failure_record_decode_truncates_at_0xff_legacy_tail() {
+        // 旧记录版本槽尾部可能残留擦除态 0xFF: 按 0/0xFF 截断后再做 UTF-8 校验
+        let mut buf = [0xFFu8; 40];
+        buf[0..4].copy_from_slice(&FAILURE_RECORD_MAGIC.to_le_bytes());
+        buf[4..9].copy_from_slice(b"1.2.3");
+        buf[36] = 1;
+        let (got, count) = decode_failure_record(&buf).unwrap();
+        assert_eq!(got.as_str(), "1.2.3");
+        assert_eq!(count, 1);
+
+        // 版本槽内非法 UTF-8 (无 0/0xFF 终止符) → None
+        let mut bad = [0xFEu8; 40];
+        bad[0..4].copy_from_slice(&FAILURE_RECORD_MAGIC.to_le_bytes());
+        bad[36] = 1;
+        assert_eq!(decode_failure_record(&bad), None);
     }
 
     // ===== otadata / CRC 参考值回归 =====
