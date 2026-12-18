@@ -1,13 +1,4 @@
 //! 音量映射 — 用户百分比 (0~100) ↔ ES8311 REG32
-//!
-//! ES8311 REG32 是 dB 线性映射: 0 = -95.5dB, 191 = 0dB, 255 = +32dB
-//! (步进 0.5dB)。满幅 PCM 再叠加 +32dB 会硬削顶 (真机 VOL 100% 破音)，
-//! 因此 100% 只到 **-3dB** (REG 185) 留一点模拟余量：
-//! - 0%: REG 0 = -95.5dB (实际静音)
-//! - 1%~100%: REG 91 (-50dB) ~ 185 (-3dB)
-//!
-//! 60% ≈ -21.8dB，与旧线性映射的 60% (-19dB) 接近；低音量段比旧映射
-//! 更可用 (旧映射 30% 只有 -57dB，几乎不可闻)。
 
 /// 用户音量百分比范围 (0 = 静音, 100 = 最大)
 pub const VOLUME_MIN: u8 = 0;
@@ -18,46 +9,54 @@ pub const CODEC_REG_MAX: u8 = 185;
 /// 最小非零音量对应的 REG32 (-50dB)
 pub const CODEC_REG_MIN: u8 = 91;
 
-/// 百分比 → REG32 (0% 静音, 1~100% 映射到 -50dB~-3dB)
-#[must_use]
-pub const fn percent_to_codec(percent: u8) -> u8 {
-    if percent == 0 {
-        return 0;
-    }
-    let p = if percent > VOLUME_MAX {
-        VOLUME_MAX
-    } else {
-        percent
-    } as u16;
-    let span = (CODEC_REG_MAX - CODEC_REG_MIN) as u16;
-    CODEC_REG_MIN + (p * span / VOLUME_MAX as u16) as u8
+const _: () = {
+    assert!(VOLUME_MIN < VOLUME_MAX);
+    assert!(CODEC_REG_MIN < CODEC_REG_MAX);
+};
+
+const CODEC_SPAN: u32 = (CODEC_REG_MAX - CODEC_REG_MIN) as u32;
+const VOLUME_SPAN: u32 = (VOLUME_MAX - VOLUME_MIN) as u32;
+
+#[inline]
+const fn div_round_u32(num: u32, den: u32) -> u32 {
+    (num + den / 2) / den
 }
 
-/// REG32 → 百分比 (用于显示; 取整误差 ±1)
+/// 百分比 → REG32（0 为静音；1..=100 线性映射到 `[CODEC_REG_MIN, CODEC_REG_MAX]`）
+#[must_use]
+pub const fn percent_to_codec(percent: u8) -> u8 {
+    if percent == VOLUME_MIN {
+        return 0;
+    }
+
+    let p = percent.clamp(VOLUME_MIN + 1, VOLUME_MAX) as u32;
+    let norm = div_round_u32((p - 1) * VOLUME_SPAN, VOLUME_SPAN - 1);
+    let reg = CODEC_REG_MIN as u32 + div_round_u32(norm * CODEC_SPAN, VOLUME_SPAN);
+
+    reg.min(CODEC_REG_MAX as u32) as u8
+}
+
+/// REG32 → 百分比（0 为静音；非零钳制到 `[CODEC_REG_MIN, CODEC_REG_MAX]` 后映射回 `1..=100`）
 #[must_use]
 pub const fn codec_to_percent(reg: u8) -> u8 {
     if reg == 0 {
-        0
-    } else if reg <= CODEC_REG_MIN {
-        1
-    } else {
-        let span = (CODEC_REG_MAX - CODEC_REG_MIN) as u16;
-        let p = (reg - CODEC_REG_MIN) as u16 * VOLUME_MAX as u16 / span;
-        if p > VOLUME_MAX as u16 {
-            VOLUME_MAX
-        } else {
-            p as u8
-        }
+        return VOLUME_MIN;
     }
+
+    let clamped = reg.clamp(CODEC_REG_MIN, CODEC_REG_MAX);
+    let offset = (clamped - CODEC_REG_MIN) as u32;
+    let p = div_round_u32(offset * (VOLUME_SPAN - 1), CODEC_SPAN);
+
+    (VOLUME_MIN + 1 + p as u8).min(VOLUME_MAX)
 }
 
-/// 在当前百分比上增减 `delta`, 结果钳制到 [0, 100]
+/// 在当前百分比上增减 `delta`，结果钳制到 `[VOLUME_MIN, VOLUME_MAX]`
 #[must_use]
-pub fn adjust_volume(current: u8, delta: i16) -> u8 {
-    let next = current as i32 + delta as i32;
+pub const fn adjust_volume(current: u8, delta: i16) -> u8 {
+    let base = current.clamp(VOLUME_MIN, VOLUME_MAX) as i32;
+    let next = base + delta as i32;
     next.clamp(VOLUME_MIN as i32, VOLUME_MAX as i32) as u8
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
